@@ -55,27 +55,36 @@ let mask_into ~key ~src ~src_off ~dst ~dst_off ~len =
     Bigstringaf.unsafe_set dst (dst_off + i) (Char.unsafe_chr (b lxor k))
   done
 
+let fin_bit = 0x80
+let mask_bit = 0x80
+
+(* The two bytes that every frame begins with, and the bytes that a payload
+   longer than 125 adds for its length (RFC 6455 §5.2). *)
+let first_bytes b0 ~mask_bit len =
+  let bytes = Bytes.create (if len <= 125 then 2 else if len <= 0xFFFF then 4 else 10) in
+  Bytes.set_uint8 bytes 0 b0;
+  Bytes.set_uint8 bytes 1
+    (mask_bit lor if len <= 125 then len else if len <= 0xFFFF then 126 else 127);
+  if len > 0xFFFF then Bytes.set_int64_be bytes 2 (Int64.of_int len)
+  else if len > 125 then Bytes.set_uint16_be bytes 2 len;
+  Bytes.unsafe_to_string bytes
+
+let header ?(fin = true) opcode ~length =
+  if length < 0 then invalid_arg "Frame.header: negative length";
+  first_bytes ((if fin then fin_bit else 0) lor Opcode.to_int opcode) ~mask_bit:0 length
+
 let serialize ?mask t f =
   let payload = t.payload in
   let len = Bigstringaf.length payload in
   let b0 =
-    (if t.fin then 0x80 else 0)
+    (if t.fin then fin_bit else 0)
     lor (if t.rsv1 then 0x40 else 0)
     lor (if t.rsv2 then 0x20 else 0)
     lor (if t.rsv3 then 0x10 else 0)
     lor Opcode.to_int t.opcode
   in
-  Faraday.write_uint8 f b0;
-  let mask_bit = match mask with Some _ -> 0x80 | None -> 0x00 in
-  if len <= 125 then Faraday.write_uint8 f (mask_bit lor len)
-  else if len <= 0xFFFF then begin
-    Faraday.write_uint8 f (mask_bit lor 126);
-    Faraday.BE.write_uint16 f len
-  end
-  else begin
-    Faraday.write_uint8 f (mask_bit lor 127);
-    Faraday.BE.write_uint64 f (Int64.of_int len)
-  end;
+  Faraday.write_string f
+    (first_bytes b0 ~mask_bit:(if Option.is_some mask then mask_bit else 0) len);
   match mask with
   | None -> Faraday.write_bigstring f payload
   | Some key ->

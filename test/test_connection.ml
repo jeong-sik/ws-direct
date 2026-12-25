@@ -292,6 +292,105 @@ let qcheck_any_cut =
         String.equal message (Bigstringaf.to_string payload)
       | _ -> false)
 
+(* --- one event at a time ------------------------------------------------- *)
+
+let test_one_event_at_a_time () =
+  let c = C.create C.Server in
+  let frames =
+    [ cf F.Opcode.Ping "a"
+    ; cf F.Opcode.Text "one"
+    ; cf ~fin:false F.Opcode.Text "tw"
+    ; cf F.Opcode.Pong "b"
+    ; cf F.Opcode.Continuation "o"
+    ; cf F.Opcode.Close ""
+    ; cf F.Opcode.Text "after the end"
+    ]
+  in
+  let wire = String.concat "" frames in
+  let size n = String.length (String.concat "" (List.filteri (fun i _ -> i < n) frames)) in
+  let bs = bs_of_string wire in
+  let next name off ~frames expected =
+    let event, consumed = C.read_event c bs ~off ~len:(String.length wire - off) in
+    Alcotest.(check bool) name true (expected event);
+    Alcotest.(check int) (name ^ ": the bytes") (size frames) (off + consumed);
+    off + consumed
+  in
+  let is_text s = function
+    | Some (C.Message { kind = C.Message.Text; payload }) -> Bigstringaf.to_string payload = s
+    | _ -> false
+  in
+  let off = next "a ping" 0 ~frames:1 (function Some (C.Ping _) -> true | _ -> false) in
+  let off = next "a message" off ~frames:2 (is_text "one") in
+  let off =
+    next "a control frame inside a message" off ~frames:4 (function
+      | Some (C.Pong _) -> true
+      | _ -> false)
+  in
+  let off = next "the rest of the message" off ~frames:5 (is_text "two") in
+  let off =
+    next "a close" off ~frames:6 (function Some (C.Close _) -> true | _ -> false)
+  in
+  Alcotest.(check bool) "what comes behind it is still there" true (off < String.length wire)
+
+let test_no_event_yet () =
+  let c = C.create C.Server in
+  let read wire = C.read_event c (bs_of_string wire) ~off:0 ~len:(String.length wire) in
+  let check name wire consumed =
+    match read wire with
+    | None, n -> Alcotest.(check int) name consumed n
+    | Some _, _ -> Alcotest.failf "%s: an event" name
+  in
+  let part = cf ~fin:false F.Opcode.Binary "part" in
+  check "no bytes" "" 0;
+  check "a part of a frame" (String.sub part 0 5) 0;
+  check "a part of a message is taken" (part ^ "\x80") (String.length part)
+
+let show = function
+  | C.Message { kind = C.Message.Text; payload } -> "text " ^ Bigstringaf.to_string payload
+  | C.Message { kind = C.Message.Binary; payload } -> "binary " ^ Bigstringaf.to_string payload
+  | C.Ping p -> "ping " ^ Bigstringaf.to_string p
+  | C.Pong p -> "pong " ^ Bigstringaf.to_string p
+  | C.Close { code; reason } ->
+    Printf.sprintf "close %s %s" (Option.fold ~none:"-" ~some:string_of_int code) reason
+  | C.Fail { code; reason } -> Printf.sprintf "fail %d %s" (Ws_direct_core.Close_code.to_int code) reason
+
+let is_the_last = function
+  | C.Close _ | C.Fail _ -> true
+  | C.Message _ | C.Ping _ | C.Pong _ -> false
+
+(* [step] gets what has not been consumed and answers with events and the
+   number of bytes it took. *)
+let events_of step wire =
+  let rec go off acc =
+    match step (String.sub wire off (String.length wire - off)) with
+    | [], _ -> List.rev acc
+    | events, n ->
+      let acc = List.rev_append events acc in
+      if is_the_last (List.hd acc) then List.rev acc else go (off + n) acc
+  in
+  List.map show (go 0 [])
+
+let qcheck_same_events =
+  let frame =
+    QCheck.Gen.(
+      let* fin = bool
+      and* opcode =
+        oneof
+          (List.map return
+             F.Opcode.[ Continuation; Continuation; Text; Binary; Ping; Pong; Close ])
+      and* payload = string_size ~gen:printable (0 -- 130) in
+      return (cf ~fin opcode payload))
+  in
+  let print = QCheck.Print.string in
+  QCheck.Test.make ~count:2_000 ~name:"the events are those of read_bytes"
+    (QCheck.make ~print QCheck.Gen.(map (String.concat "") (list_size (0 -- 8) frame)))
+    (fun wire ->
+      let one c wire =
+        let event, n = C.read_event c (bs_of_string wire) ~off:0 ~len:(String.length wire) in
+        (Option.to_list event, n)
+      and all c wire = C.read_bytes c (bs_of_string wire) ~off:0 ~len:(String.length wire) in
+      events_of (one (C.create C.Server)) wire = events_of (all (C.create C.Server)) wire)
+
 (* The buffer of one message is not the buffer of the next one. *)
 let test_messages_do_not_share () =
   let c = C.create C.Server in
@@ -359,6 +458,12 @@ let () =
         ; Alcotest.test_case "messages do not share a buffer" `Quick
             test_messages_do_not_share
         ; QCheck_alcotest.to_alcotest qcheck_any_cut
+        ] )
+    ; ( "one event at a time"
+      , [ Alcotest.test_case "each event with its bytes" `Quick
+            test_one_event_at_a_time
+        ; Alcotest.test_case "no event yet" `Quick test_no_event_yet
+        ; QCheck_alcotest.to_alcotest qcheck_same_events
         ] )
     ; ( "masking direction"
       , [ Alcotest.test_case "server requires masked" `Quick

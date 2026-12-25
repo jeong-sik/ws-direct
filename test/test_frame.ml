@@ -33,6 +33,25 @@ let test_parse_masked_text () =
     Alcotest.(check string) "payload" "Hello" (F.payload_string frame)
   | _ -> Alcotest.fail "expected Frame"
 
+let test_header () =
+  List.iter
+    (fun length ->
+      List.iter
+        (fun fin ->
+          let payload = String.make length 'x' in
+          let whole = F.to_string (F.of_string ~fin F.Opcode.Binary payload) in
+          Alcotest.(check bool)
+            (Printf.sprintf "%d bytes, fin %b" length fin)
+            true
+            (F.header ~fin F.Opcode.Binary ~length ^ payload = whole))
+        [ true; false ])
+    [ 0; 1; 125; 126; 65_535; 65_536; 1_000_000 ];
+  Alcotest.(check string) "the last frame, unless told otherwise" "\x81\x05"
+    (F.header F.Opcode.Text ~length:5);
+  match F.header F.Opcode.Text ~length:(-1) with
+  | (_ : string) -> Alcotest.fail "a negative length was accepted"
+  | exception Invalid_argument _ -> ()
+
 let test_serialize_masked_text () =
   let fr = F.of_string F.Opcode.Text "Hello" in
   Alcotest.(check string) "wire" masked_hello
@@ -178,6 +197,7 @@ let () =
         ; Alcotest.test_case "serialize unmasked text" `Quick
             test_serialize_unmasked_text
         ; Alcotest.test_case "parse masked text" `Quick test_parse_masked_text
+        ; Alcotest.test_case "header" `Quick test_header
         ; Alcotest.test_case "serialize masked text" `Quick
             test_serialize_masked_text
         ; Alcotest.test_case "ping golden" `Quick test_ping_golden

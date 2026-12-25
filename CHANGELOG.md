@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- `Connection.read_event` reads one event. A driver can stop after each message
+  and so bound what waits for the application.
+- `Frame.header` is the beginning of an unmasked frame, for a server that sends
+  the payload from a string without copying it into a frame.
+
 ### Changed
 
 - `Frame.parse` answers a payload longer than `max_payload` with the new
