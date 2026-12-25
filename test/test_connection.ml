@@ -218,6 +218,95 @@ let test_no_data_after_close () =
     Alcotest.failf "expected exactly [Close], got %d events"
       (List.length events)
 
+(* --- what a message in progress costs ----------------------------------- *)
+
+let feed c wire =
+  match C.read_bytes c (bs_of_string wire) ~off:0 ~len:(String.length wire) with
+  | events, consumed when consumed = String.length wire -> events
+  | _, consumed ->
+    Alcotest.failf "consumed %d of %d bytes" consumed (String.length wire)
+
+(* A message may come in any number of frames, and empty ones never reach
+   max_message. So the memory has to follow the bytes, not the frames. *)
+let test_cost_follows_the_bytes () =
+  let check what payload =
+    let c = C.create ~max_message:10_000 C.Server in
+    let words () = Obj.reachable_words (Obj.repr c) in
+    let next = cf ~fin:false F.Opcode.Continuation payload in
+    let feed_next () =
+      Alcotest.(check int) (what ^ ": no event") 0 (List.length (feed c next))
+    in
+    ignore (feed c (cf ~fin:false F.Opcode.Text payload) : C.event list);
+    feed_next ();
+    let after_two_frames = words () in
+    for _ = 1 to 5_000 do feed_next () done;
+    Alcotest.(check bool)
+      (Printf.sprintf "%s: %d words after 2 frames, %d after 5,002" what
+         after_two_frames (words ()))
+      true
+      (words () <= after_two_frames + 100)
+  in
+  check "empty frames" "";
+  check "frames of one byte" "x"
+
+(* If the buffer grew by one byte at a time, a message of small frames would be
+   copied again with each of them. Every buffer costs some words of the heap, so
+   frames that make it grow would cost more than frames that do not. *)
+let test_buffer_grows_rarely () =
+  let words_for payload =
+    let c = C.create C.Server in
+    ignore (feed c (cf ~fin:false F.Opcode.Binary "") : C.event list);
+    let next = bs_of_string (cf ~fin:false F.Opcode.Continuation payload) in
+    let before = Gc.minor_words () in
+    for _ = 1 to 1_000 do
+      ignore (C.read_bytes c next ~off:0 ~len:(Bigstringaf.length next))
+    done;
+    Gc.minor_words () -. before
+  in
+  let empty = words_for "" and one_byte = words_for "x" in
+  Alcotest.(check bool)
+    (Printf.sprintf "1,000 frames: %.0f words empty, %.0f with a byte" empty one_byte)
+    true
+    (one_byte < empty +. 1_000.)
+
+(* Wherever a message is cut, the pieces make the same message again. *)
+let qcheck_any_cut =
+  let gen = QCheck.Gen.(pair (string_size (0 -- 2_000)) (list_size (0 -- 8) (0 -- 300))) in
+  let print = QCheck.Print.(pair string (list int)) in
+  QCheck.Test.make ~count:500 ~name:"a message cut anywhere is the same message"
+    (QCheck.make ~print gen) (fun (message, sizes) ->
+      let rec cut from = function
+        | size :: rest when from + size <= String.length message ->
+          String.sub message from size :: cut (from + size) rest
+        | _ -> [ String.sub message from (String.length message - from) ]
+      in
+      let pieces = cut 0 sizes in
+      let last = List.length pieces - 1 in
+      let frame i piece =
+        cf ~fin:(i = last)
+          (if i = 0 then F.Opcode.Binary else F.Opcode.Continuation)
+          piece
+      in
+      match feed (C.create C.Server) (String.concat "" (List.mapi frame pieces)) with
+      | [ C.Message { kind = C.Message.Binary; payload } ] ->
+        String.equal message (Bigstringaf.to_string payload)
+      | _ -> false)
+
+(* The buffer of one message is not the buffer of the next one. *)
+let test_messages_do_not_share () =
+  let c = C.create C.Server in
+  let message a b =
+    match
+      feed c (cf ~fin:false F.Opcode.Binary a ^ cf F.Opcode.Continuation b)
+    with
+    | [ C.Message { payload; _ } ] -> payload
+    | _ -> Alcotest.fail "expected one message"
+  in
+  let first = message "aaaa" "bb" in
+  let second = message "cc" "dddd" in
+  Alcotest.(check (pair string string)) "both are whole" ("aaaabb", "ccdddd")
+    (Bigstringaf.to_string first, Bigstringaf.to_string second)
+
 (* --- size caps (RFC 6455 §7.4.1 1009) ----------------------------------- *)
 
 (* a single (unfragmented) frame is a complete message and must obey max_message *)
@@ -226,6 +315,12 @@ let test_single_frame_over_max_message () =
   let wire = cf F.Opcode.Binary "abcdef" in
   let events, _ = C.read_bytes c (bs_of_string wire) ~off:0 ~len:(String.length wire) in
   check_fail ~code:1009 "single frame over max_message" events
+
+(* nothing after the first fragment can make such a message fit *)
+let test_first_fragment_over_max_message () =
+  let c = C.create ~max_message:4 C.Server in
+  feed c (cf ~fin:false F.Opcode.Binary "abcdef")
+  |> check_fail ~code:1009 "first fragment over max_message"
 
 let test_single_frame_within_max_message () =
   let c = C.create ~max_message:8 C.Server in
@@ -236,12 +331,14 @@ let test_single_frame_within_max_message () =
     Alcotest.(check string) "delivered" "abcd" (Bigstringaf.to_string payload)
   | _ -> Alcotest.fail "expected a delivered message within the cap"
 
-(* a frame whose payload exceeds max_frame is rejected at parse (1002) *)
+(* A frame longer than max_frame is refused as soon as its header is there. It
+   is too big, not malformed, and the peer should learn which. *)
 let test_frame_over_max_frame () =
   let c = C.create ~max_frame:4 C.Server in
   let wire = cf F.Opcode.Binary "abcdef" in
-  let events, _ = C.read_bytes c (bs_of_string wire) ~off:0 ~len:(String.length wire) in
-  check_fail ~code:1002 "frame over max_frame" events
+  let header = 6 in
+  let events, _ = C.read_bytes c (bs_of_string wire) ~off:0 ~len:header in
+  check_fail ~code:1009 "frame over max_frame" events
 
 let () =
   Alcotest.run "ws-direct-core connection"
@@ -255,6 +352,13 @@ let () =
         ; Alcotest.test_case "partial trailing frame" `Quick test_partial_tail
         ; Alcotest.test_case "reassembly across reads" `Quick
             test_reassembly_across_reads
+        ; Alcotest.test_case "cost follows the bytes, not the frames" `Quick
+            test_cost_follows_the_bytes
+        ; Alcotest.test_case "the buffer grows rarely" `Quick
+            test_buffer_grows_rarely
+        ; Alcotest.test_case "messages do not share a buffer" `Quick
+            test_messages_do_not_share
+        ; QCheck_alcotest.to_alcotest qcheck_any_cut
         ] )
     ; ( "masking direction"
       , [ Alcotest.test_case "server requires masked" `Quick
@@ -301,9 +405,11 @@ let () =
     ; ( "size caps"
       , [ Alcotest.test_case "single frame over max_message -> 1009" `Quick
             test_single_frame_over_max_message
+        ; Alcotest.test_case "first fragment over max_message -> 1009" `Quick
+            test_first_fragment_over_max_message
         ; Alcotest.test_case "single frame within max_message" `Quick
             test_single_frame_within_max_message
-        ; Alcotest.test_case "frame over max_frame -> 1002" `Quick
+        ; Alcotest.test_case "frame over max_frame -> 1009" `Quick
             test_frame_over_max_frame
         ] )
     ]

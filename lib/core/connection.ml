@@ -32,12 +32,15 @@ type t =
   ; max_frame : int (* cap on one frame's payload (DoS guard before reassembly) *)
   ; mutable frag_kind : Message.kind option
       (* the data kind of an in-progress fragmented message, if any *)
-  ; mutable frag_chunks : Bigstringaf.t list (* reversed: most recent first *)
+  ; mutable frag_buffer : Bigstringaf.t
+      (* the payload so far is in the first [frag_len] bytes *)
   ; mutable frag_len : int
   ; mutable frag_utf8 : Utf8.t option
       (* incremental UTF-8 decoder for an in-progress fragmented Text message;
          [None] for Binary (RFC 6455 §8.1 only constrains Text) *)
   }
+
+let no_bytes = Bigstringaf.empty
 
 let create ?(max_message = Frame.default_max_payload)
     ?(max_frame = Frame.default_max_payload) role =
@@ -45,14 +48,14 @@ let create ?(max_message = Frame.default_max_payload)
   ; max_message
   ; max_frame
   ; frag_kind = None
-  ; frag_chunks = []
+  ; frag_buffer = no_bytes
   ; frag_len = 0
   ; frag_utf8 = None
   }
 
 let reset_frag t =
   t.frag_kind <- None;
-  t.frag_chunks <- [];
+  t.frag_buffer <- no_bytes;
   t.frag_len <- 0;
   t.frag_utf8 <- None
 
@@ -61,19 +64,22 @@ let kind_of_data_opcode : Frame.Opcode.t -> Message.kind = function
   | Frame.Opcode.Binary -> Message.Binary
   | _ -> assert false (* only called for Text/Binary *)
 
-(* Concatenate reversed chunks (most-recent-first) into one bigstring in
-   original order. *)
-let concat_rev chunks total =
-  let out = Bigstringaf.create total in
-  let pos = ref total in
-  List.iter
-    (fun c ->
-      let n = Bigstringaf.length c in
-      pos := !pos - n;
-      Bigstringaf.blit c ~src_off:0 out ~dst_off:!pos ~len:n)
-    chunks;
-  out
+(* Adds a fragment to the message in progress. The bytes are copied into one
+   buffer that doubles, and the frame is dropped: kept in a list, a peer could
+   make us hold any number of empty frames without coming near [max_message]. *)
+let append_fragment t payload =
+  let len = Bigstringaf.length payload in
+  let needed = t.frag_len + len in
+  let capacity = Bigstringaf.length t.frag_buffer in
+  if needed > capacity then begin
+    let buffer = Bigstringaf.create (max needed (2 * capacity)) in
+    Bigstringaf.blit t.frag_buffer ~src_off:0 buffer ~dst_off:0 ~len:t.frag_len;
+    t.frag_buffer <- buffer
+  end;
+  Bigstringaf.blit payload ~src_off:0 t.frag_buffer ~dst_off:t.frag_len ~len;
+  t.frag_len <- needed
 
+let fail_too_big reason = Fail { code = Close_code.message_too_big; reason }
 let fail_protocol reason = Fail { code = Close_code.protocol_error; reason }
 let fail_utf8 reason = Fail { code = Close_code.invalid_payload; reason }
 
@@ -109,9 +115,7 @@ let begin_fragment t kind payload =
   match kind with
   | Message.Binary ->
     t.frag_kind <- Some kind;
-    t.frag_chunks <- [ payload ];
-    t.frag_len <- bs_len payload;
-    t.frag_utf8 <- None;
+    append_fragment t payload;
     None
   | Message.Text ->
     let u = Utf8.create () in
@@ -119,8 +123,7 @@ let begin_fragment t kind payload =
       Some (fail_utf8 "text message is not valid UTF-8")
     else begin
       t.frag_kind <- Some kind;
-      t.frag_chunks <- [ payload ];
-      t.frag_len <- bs_len payload;
+      append_fragment t payload;
       t.frag_utf8 <- Some u;
       None
     end
@@ -149,15 +152,11 @@ let handle_frame t (p : Frame.parsed) : event option =
           (fail_protocol "expected a continuation frame, got a new data frame")
       else begin
         let kind = kind_of_data_opcode op in
-        if not f.Frame.fin then begin_fragment t kind f.Frame.payload
-        else if bs_len f.Frame.payload > t.max_message then
-          (* a single frame is itself a complete message, so it must obey the
-             message cap — the fragmented path is not the only way to exceed it *)
-          Some
-            (Fail
-               { code = Close_code.message_too_big
-               ; reason = "message exceeds maximum size"
-               })
+        if bs_len f.Frame.payload > t.max_message then
+          (* a single frame can exceed the message cap, whether it is the
+             whole message or its first fragment *)
+          Some (fail_too_big "message exceeds maximum size")
+        else if not f.Frame.fin then begin_fragment t kind f.Frame.payload
         else begin
           (* a complete, unfragmented message *)
           match kind with
@@ -176,11 +175,7 @@ let handle_frame t (p : Frame.parsed) : event option =
         let new_len = t.frag_len + bs_len f.Frame.payload in
         if new_len > t.max_message then begin
           reset_frag t;
-          Some
-            (Fail
-               { code = Close_code.message_too_big
-               ; reason = "reassembled message exceeds maximum size"
-               })
+          Some (fail_too_big "reassembled message exceeds maximum size")
         end
         else begin
           let utf8_ok =
@@ -193,8 +188,7 @@ let handle_frame t (p : Frame.parsed) : event option =
             Some (fail_utf8 "text message is not valid UTF-8")
           end
           else begin
-            t.frag_chunks <- f.Frame.payload :: t.frag_chunks;
-            t.frag_len <- new_len;
+            append_fragment t f.Frame.payload;
             if not f.Frame.fin then None
             else
               match t.frag_utf8 with
@@ -202,7 +196,7 @@ let handle_frame t (p : Frame.parsed) : event option =
                 reset_frag t;
                 Some (fail_utf8 "text message ends mid-sequence")
               | _ ->
-                let payload = concat_rev t.frag_chunks t.frag_len in
+                let payload = Bigstringaf.sub t.frag_buffer ~off:0 ~len:t.frag_len in
                 reset_frag t;
                 Some (Message { Message.kind; payload })
           end
@@ -227,6 +221,8 @@ let read_bytes t bs ~off ~len =
       | Frame.Incomplete -> (List.rev acc, consumed)
       | Frame.Protocol_error msg ->
         (List.rev (fail_protocol msg :: acc), consumed)
+      | Frame.Too_large _ ->
+        (List.rev (fail_too_big "frame exceeds maximum size" :: acc), consumed)
       | Frame.Frame (p, n) -> (
         match handle_frame t p with
         | Some ev when is_terminal_event ev ->

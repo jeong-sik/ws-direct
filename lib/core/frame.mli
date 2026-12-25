@@ -75,6 +75,9 @@ type parse =
   | Frame of parsed * int
       (** a complete frame and the total number of bytes it consumed *)
   | Incomplete  (** not enough bytes buffered yet; retry after more arrive *)
+  | Too_large of int
+      (** the frame announces a payload of that many bytes, more than
+          [max_payload] *)
   | Protocol_error of string  (** a malformed frame; the connection must fail *)
 
 (** Default DoS guard for a single frame's payload (64 MiB). *)
@@ -84,8 +87,9 @@ val default_max_payload : int
     [bs.\[off .. off+len-1\]].
 
     - {!Incomplete} when fewer than the full frame's bytes are present.
+    - {!Too_large} for a payload exceeding [max_payload], as soon as the
+      header is there.
     - {!Protocol_error} for reserved opcodes, control frames that are
-      fragmented or exceed 125 bytes, or payloads exceeding [max_payload] /
-      [max_int].
+      fragmented or exceed 125 bytes, or payloads exceeding [max_int].
     - {!Frame} with the payload already unmasked. *)
 val parse : ?max_payload:int -> Bigstringaf.t -> off:int -> len:int -> parse

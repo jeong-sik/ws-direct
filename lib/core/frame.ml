@@ -99,6 +99,7 @@ type parsed =
 type parse =
   | Frame of parsed * int
   | Incomplete
+  | Too_large of int
   | Protocol_error of string
 
 let default_max_payload = 64 * 1024 * 1024
@@ -144,13 +145,10 @@ let parse ?(max_payload = default_max_payload) bs ~off ~len =
           (len7 = 126 && payload_len < 126)
           || (len7 = 127 && payload_len <= 0xFFFF)
         then Protocol_error "non-minimal length encoding"
-        else if payload_len > max_payload then
-          Protocol_error
-            (Printf.sprintf "payload length %d exceeds max %d" payload_len
-               max_payload)
         else if Opcode.is_control opcode && (payload_len > 125 || not fin) then
           Protocol_error
             "control frame must have payload <= 125 bytes and FIN set"
+        else if payload_len > max_payload then Too_large payload_len
         else begin
           let mask_off = off + 2 + ext_len_bytes in
           let payload_off = mask_off + if masked then 4 else 0 in
