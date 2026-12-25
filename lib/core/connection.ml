@@ -210,29 +210,32 @@ let is_terminal_event = function
   | Close _ | Fail _ -> true
   | Message _ | Ping _ | Pong _ -> false
 
+let read_event t bs ~off ~len =
+  let rec from consumed =
+    match
+      Frame.parse ~max_payload:t.max_frame bs ~off:(off + consumed)
+        ~len:(len - consumed)
+    with
+    | Frame.Incomplete -> (None, consumed)
+    | Frame.Protocol_error msg -> (Some (fail_protocol msg), consumed)
+    | Frame.Too_large _ ->
+      (Some (fail_too_big "frame exceeds maximum size"), consumed)
+    | Frame.Frame (p, n) -> (
+      match handle_frame t p with
+      | Some _ as event -> (event, consumed + n)
+      | None -> from (consumed + n))
+  in
+  from 0
+
 let read_bytes t bs ~off ~len =
   let rec loop acc consumed =
-    if consumed >= len then (List.rev acc, consumed)
-    else
-      match
-        Frame.parse ~max_payload:t.max_frame bs ~off:(off + consumed)
-          ~len:(len - consumed)
-      with
-      | Frame.Incomplete -> (List.rev acc, consumed)
-      | Frame.Protocol_error msg ->
-        (List.rev (fail_protocol msg :: acc), consumed)
-      | Frame.Too_large _ ->
-        (List.rev (fail_too_big "frame exceeds maximum size" :: acc), consumed)
-      | Frame.Frame (p, n) -> (
-        match handle_frame t p with
-        | Some ev when is_terminal_event ev ->
-          (* Stop at the first terminal event, included as the final event
-             (mirroring the Protocol_error arm). The terminal frame's [n] bytes
-             are consumed; any trailing bytes in this buffer are deliberately
-             left unparsed — the driver shuts the connection down on this
-             event, so a later frame must never reach the application. *)
-          (List.rev (ev :: acc), consumed + n)
-        | Some ev -> loop (ev :: acc) (consumed + n)
-        | None -> loop acc (consumed + n))
+    match read_event t bs ~off:(off + consumed) ~len:(len - consumed) with
+    | None, n -> (List.rev acc, consumed + n)
+    | Some ev, n when is_terminal_event ev ->
+      (* The bytes behind it are deliberately left unparsed: the driver shuts
+         the connection down on this event, so a later frame must never reach
+         the application. *)
+      (List.rev (ev :: acc), consumed + n)
+    | Some ev, n -> loop (ev :: acc) (consumed + n)
   in
   loop [] 0

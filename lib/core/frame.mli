@@ -66,6 +66,13 @@ val serialize : ?mask:string -> t -> Faraday.t -> unit
 (** Convenience wrapper over {!serialize} returning a fresh string. *)
 val to_string : ?mask:string -> t -> string
 
+(** [header ?fin opcode ~length] is how an unmasked frame begins, up to its
+    payload of [length] bytes. A server that has the payload as a string sends
+    this and then the string, and saves the copy that a {!t} needs.
+
+    @raise Invalid_argument if [length] is negative. *)
+val header : ?fin:bool -> Opcode.t -> length:int -> string
+
 type parsed =
   { frame : t
   ; masked : bool  (** whether the wire frame had the MASK bit set *)

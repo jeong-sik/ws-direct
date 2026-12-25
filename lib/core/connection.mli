@@ -56,6 +56,17 @@ val create : ?max_message:int -> ?max_frame:int -> role -> t
     fragmentation ordering, and rejects set RSV bits (no extensions). *)
 val handle_frame : t -> Frame.parsed -> event option
 
+(** [read_event t bs ~off ~len] parses the frames in [bs.\[off .. off+len-1\]]
+    up to the first event. The result is that event, or [None] when it needs
+    more bytes than there are, and the number of bytes consumed. After a
+    {!Fail} or a {!Close} the rest must not be parsed.
+
+    This is for a driver that bounds what waits for the application. A message
+    takes more memory than its frame, and a buffer can be full of frames with
+    an empty payload: {!read_bytes} turns all of them into messages at once,
+    with this function the driver can stop after any of them. *)
+val read_event : t -> Bigstringaf.t -> off:int -> len:int -> event option * int
+
 (** [read_bytes t bs ~off ~len] parses and drains {e every} complete frame in
     [bs.\[off .. off+len-1\]] in a single call, returning the resulting events
     in order and the number of bytes consumed. An incomplete trailing frame is
