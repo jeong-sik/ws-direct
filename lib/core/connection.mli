@@ -44,7 +44,11 @@ type t
 (** [create ?max_message ?max_frame role] is a fresh assembler. [max_message]
     (default 64 MiB) bounds a complete message — single-frame or reassembled.
     [max_frame] (default 64 MiB) bounds one frame's payload, rejecting an
-    oversized frame before it is buffered. *)
+    oversized frame before it is buffered. Both end in a {!Fail} with
+    [Close_code.message_too_big] (1009).
+
+    The memory of a message in progress follows its bytes, in however many
+    frames they come. *)
 val create : ?max_message:int -> ?max_frame:int -> role -> t
 
 (** Feed one already-parsed frame. Returns [None] while a fragmented message is

@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- `Frame.parse` answers a payload longer than `max_payload` with the new
+  `Too_large`, not with `Protocol_error`. `Connection` closes with 1009
+  (message too big) then. Before, the peer was told 1002, a protocol error.
+
+### Fixed
+
+- A fragmented message is kept in one buffer. Before, every fragment stayed
+  allocated until the last one: 3,000,000 empty fragments took 180 MB and never
+  reached `max_message`.
+- A first fragment longer than `max_message` is refused at once.
+
 ## 0.2.0 (2026-09-24)
 
 ### Added

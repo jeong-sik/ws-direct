@@ -45,6 +45,7 @@ let read_frame flow =
     match F.parse bs ~off:0 ~len:(String.length s) with
     | F.Frame (p, _) -> p
     | F.Incomplete -> loop ()
+    | F.Too_large n -> Alcotest.failf "server frame of %d bytes" n
     | F.Protocol_error m -> Alcotest.failf "server frame parse: %s" m
   in
   loop ()

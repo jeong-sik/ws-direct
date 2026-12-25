@@ -75,12 +75,20 @@ let test_max_payload_guard () =
   (* a header announcing 1000 bytes, parsed with max_payload=10 *)
   let fr = F.of_string F.Opcode.Binary (String.make 1000 'y') in
   let wire = F.to_string fr in
-  match
-    F.parse ~max_payload:10 (bs_of_string wire) ~off:0
-      ~len:(String.length wire)
-  with
+  let parse max_payload wire =
+    F.parse ~max_payload (bs_of_string wire) ~off:0 ~len:(String.length wire)
+  in
+  (match parse 999 wire with
+  | F.Too_large announced -> Alcotest.(check int) "announced" 1000 announced
+  | _ -> Alcotest.fail "expected Too_large when payload exceeds max");
+  (match parse 1000 wire with
+  | F.Frame (_, consumed) ->
+    Alcotest.(check int) "a payload of max bytes" (String.length wire) consumed
+  | _ -> Alcotest.fail "expected a frame when the payload has max bytes");
+  (* no control frame may be that long, whatever the limit *)
+  match parse 999 (F.to_string (F.of_string F.Opcode.Ping (String.make 1000 'y'))) with
   | F.Protocol_error _ -> ()
-  | _ -> Alcotest.fail "expected Protocol_error when payload exceeds max"
+  | _ -> Alcotest.fail "expected Protocol_error for a long ping"
 
 (* RFC 6455 §5.2: the length MUST use the minimal number of bytes. These wire
    frames are hand-crafted because [serialize] always emits the minimal form, so
