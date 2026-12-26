@@ -188,6 +188,14 @@ let test_close_reserved_code () =
   drain C.Server (cf F.Opcode.Close "\x03\xed") |> fst
   |> check_fail ~code:1002 "reserved close code 1005"
 
+(* RFC 6455 §7.4 and the registry of IANA, whatever code there is. *)
+let test_all_close_codes () =
+  let accepted = List.filter (fun n -> Result.is_ok (CC.of_wire n)) (List.init 65536 Fun.id) in
+  let range first last = List.init (last - first + 1) (fun i -> first + i) in
+  Alcotest.(check (list int)) "accepted"
+    (range 1000 1003 @ range 1007 1014 @ range 3000 4999)
+    accepted
+
 let test_close_bad_reason_utf8 () =
   (* 0x03e8 = 1000 with an invalid-UTF-8 reason byte *)
   drain C.Server (cf F.Opcode.Close "\x03\xe8\xff") |> fst
@@ -498,6 +506,7 @@ let () =
         ; Alcotest.test_case "1-byte close -> 1002" `Quick test_close_one_byte
         ; Alcotest.test_case "reserved close code -> 1002" `Quick
             test_close_reserved_code
+        ; Alcotest.test_case "every code there is" `Quick test_all_close_codes
         ; Alcotest.test_case "non-UTF-8 reason -> 1007" `Quick
             test_close_bad_reason_utf8
         ] )

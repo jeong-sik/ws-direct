@@ -21,6 +21,9 @@
   allocated until the last one: 3,000,000 empty fragments took 180 MB and never
   reached `max_message`.
 - A first fragment longer than `max_message` is refused at once.
+- `Close_code.of_wire` accepts 1012 (service restart), 1013 (try again later) and
+  1014 (bad gateway), which IANA has registered since the RFC. Before, a peer that
+  closed with one of them got 1002, a protocol error.
 
 ## 0.2.0 (2026-09-24)
 
