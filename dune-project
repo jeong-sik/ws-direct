@@ -1,7 +1,7 @@
 (lang dune 3.13)
 
 (name ws-direct)
-(version 0.2.0)
+(version 0.3.0)
 
 (generate_opam_files true)
 
