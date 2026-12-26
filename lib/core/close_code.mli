@@ -22,8 +22,8 @@ val message_too_big : t
 (** [of_wire n] validates a close code received in a peer's Close frame.
 
     [Error] for any value an endpoint must not have sent on the wire: 0-999, the
-    reserved 1004/1005/1006/1015, the unassigned 1012-2999, and >=5000. The
-    accepted set is the registered protocol codes (1000-1003, 1007-1011) and the
+    reserved 1004/1005/1006/1015, the unassigned 1016-2999, and >=5000. The
+    accepted set is the registered protocol codes (1000-1003, 1007-1014) and the
     library/application range 3000-4999. *)
 val of_wire : int -> (t, string) result
 
